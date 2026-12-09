@@ -126,3 +126,30 @@ fn test_compaction_integration() {
     let stats = compactor.stats();
     assert_eq!(stats.total_tables, 2);
 }
+
+fn flush_batches(compactor: &mut CompactionManager, storage: &mut InMemoryStorage, batches: u32, value: &[u8]) {
+    for batch in 0..batches {
+        let mut memtable = TestMemtable::new(100);
+        for i in 0..100 {
+            memtable.insert(&make_key(batch * 100 + i), value).unwrap();
+        }
+        compactor.flush_memtable(&memtable, storage).unwrap();
+    }
+    for k in 0..batches * 100 {
+        assert_eq!(compactor.get(&make_key(k)), Some(value), "key {} lost", k);
+    }
+}
+
+#[test]
+fn test_compaction_past_size_threshold() {
+    // ~100 KB per flush, so level 0 passes 1 MB on the 11th flush.
+    let (mut storage, mut compactor) = (InMemoryStorage::new(), CompactionManager::new(50));
+    flush_batches(&mut compactor, &mut storage, 12, &[7u8; 1000]);
+    assert_eq!(compactor.stats().level1_tables, 1);
+}
+
+#[test]
+fn test_compaction_when_levels_fill_by_count() {
+    let (mut storage, mut compactor) = (InMemoryStorage::new(), CompactionManager::new(3));
+    flush_batches(&mut compactor, &mut storage, 40, b"v");
+}

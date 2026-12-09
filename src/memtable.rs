@@ -44,7 +44,7 @@ impl<const K_SIZE: usize, const V_SIZE: usize>
             return Err(MemtableError::KeyExists);
         }
 
-        if value.len() > V_SIZE {
+        if value.len() > V_SIZE || K_SIZE + value.len() + 8 > crate::BLOCK_SIZE { // must fit one block
             return Err(MemtableError::ValueTooLarge);
         }
 

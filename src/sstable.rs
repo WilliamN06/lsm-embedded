@@ -14,19 +14,22 @@ pub struct Block {
 }
 
 impl Block {
-    pub fn new(data: &[u8]) -> Self {
+    pub fn new(data: &[u8]) -> Result<Self, StorageError> {
+        if data.len() > BLOCK_SIZE {
+            return Err(StorageError::Full);
+        }
         let mut block_data = [0u8; BLOCK_SIZE];
-        let len = data.len().min(BLOCK_SIZE);
+        let len = data.len();
         block_data[..len].copy_from_slice(&data[..len]);
         
         let mut hasher = Hasher::new();
         hasher.update(&block_data);
         let checksum = hasher.finalize();
         
-        Self {
+        Ok(Self {
             data: block_data,
             checksum,
-        }
+        })
     }
 
     pub fn verify(&self) -> bool {
@@ -101,37 +104,42 @@ impl SSTable {
         memtable: &crate::memtable::Memtable<K, V>,
         id: u32,
     ) -> Self {
+        let mut entries: Vec<_> = memtable.iter().map(|(k, v)| (&k[..], v)).collect();
+        entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        Self::from_entries(entries.into_iter(), id)
+    }
+
+    /// Builds a table from entries sorted by key.
+    pub fn from_entries<'a>(entries: impl Iterator<Item = (&'a [u8], &'a [u8])>, id: u32) -> Self {
         let mut blocks = Vec::new();
         let mut block_offsets = Vec::new();
         let mut current_block_data = Vec::<u8>::with_capacity(BLOCK_SIZE);
         let mut key_count = 0;
-        let mut min_key = [0xFFu8; 16];
+        let mut min_key = [0u8; 16];
         let mut max_key = [0x00u8; 16];
 
-        for (key, value) in memtable.iter() {
-            let entry_size = K + value.len() + 8;
+        for (key, value) in entries {
+            let entry_size = key.len() + value.len() + 8;
             if current_block_data.len() + entry_size > BLOCK_SIZE && !current_block_data.is_empty() {
-                let block_data = current_block_data.as_slice();
-                let block = Block::new(block_data);
-                blocks.push(block);
+                blocks.push(Block::new(&current_block_data).expect("entries fit in a block"));
                 current_block_data.clear();
             }
 
             // Write: key_len (4 bytes), key (K bytes), value_len (4 bytes), value
-            current_block_data.extend_from_slice(&(K as u32).to_le_bytes());
+            current_block_data.extend_from_slice(&(key.len() as u32).to_le_bytes());
             current_block_data.extend_from_slice(&key[..]);
             current_block_data.extend_from_slice(&(value.len() as u32).to_le_bytes());
             current_block_data.extend_from_slice(value);
 
-            for i in 0..K.min(16) {
-                if key[i] < min_key[i] { min_key[i] = key[i]; }
-                if key[i] > max_key[i] { max_key[i] = key[i]; }
-            }
+            let n = key.len().min(16);
+            if key_count == 0 { min_key[..n].copy_from_slice(&key[..n]); }
+            max_key = [0u8; 16];
+            max_key[..n].copy_from_slice(&key[..n]);
             key_count += 1;
         }
 
         if !current_block_data.is_empty() {
-            let block = Block::new(current_block_data.as_slice());
+            let block = Block::new(&current_block_data).expect("entries fit in a block");
             blocks.push(block);
         }
 
@@ -212,47 +220,13 @@ impl SSTable {
         None
     }
 
+    /// All entries in key order.
+    pub fn iter(&self) -> impl Iterator<Item = (&[u8], &[u8])> + '_ {
+        self.blocks.iter().flat_map(|block| block_entries(&block.data))
+    }
+
     fn find_key_in_block<'a>(block: &'a Block, key: &[u8]) -> Option<&'a [u8]> {
-        let data = &block.data;
-        let mut pos = 0;
-        let key_len = key.len();
-        
-        while pos + 4 <= data.len() {
-            // Read key length from the block
-            let block_key_len = u32::from_le_bytes([
-                data[pos], data[pos+1], data[pos+2], data[pos+3]
-            ]) as usize;
-            pos += 4;
-            
-            if pos + block_key_len > data.len() {
-                break;
-            }
-            
-            let block_key = &data[pos..pos + block_key_len];
-            pos += block_key_len;
-            
-            if pos + 4 > data.len() {
-                break;
-            }
-            
-            let val_len = u32::from_le_bytes([
-                data[pos], data[pos+1], data[pos+2], data[pos+3]
-            ]) as usize;
-            pos += 4;
-            
-            if pos + val_len > data.len() {
-                break;
-            }
-            
-            // Compare keys
-            if block_key_len == key_len && block_key == key {
-                return Some(&data[pos..pos + val_len]);
-            }
-            
-            pos += val_len;
-        }
-        
-        None
+        block_entries(&block.data).find(|(k, _)| *k == key).map(|(_, v)| v)
     }
 
     pub fn total_size(&self) -> u64 {
@@ -343,6 +317,19 @@ impl SSTable {
     }
 }
 
+fn block_entries<'a>(data: &'a [u8]) -> impl Iterator<Item = (&'a [u8], &'a [u8])> + 'a {
+    let mut pos = 0;
+    core::iter::from_fn(move || {
+        let key_len = u32::from_le_bytes(data.get(pos..pos + 4)?.try_into().ok()?) as usize;
+        let key = data.get(pos + 4..pos + 4 + key_len).filter(|_| key_len > 0)?;
+        pos += 4 + key_len;
+        let val_len = u32::from_le_bytes(data.get(pos..pos + 4)?.try_into().ok()?) as usize;
+        let value = data.get(pos + 4..pos + 4 + val_len)?;
+        pos += 4 + val_len;
+        Some((key, value))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,7 +341,7 @@ mod tests {
     #[test]
     fn test_block_checksum() {
         let data = [1, 2, 3, 4, 5];
-        let block = Block::new(&data);
+        let block = Block::new(&data).unwrap();
         assert!(block.verify());
         
         let mut corrupted = block;

@@ -1,5 +1,6 @@
 use crate::sstable::SSTable;
 use crate::storage::Storage;
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 pub struct Level {
@@ -42,7 +43,7 @@ impl Level {
     }
 
     pub fn get(&self, key: &[u8]) -> Option<&[u8]> {
-        for table in &self.tables {
+        for table in self.tables.iter().rev() { // newest first
             if let Some(value) = table.get(key) {
                 return Some(value);
             }
@@ -58,7 +59,12 @@ impl Level {
             return Err(CompactionError::NoTables);
         }
 
-        let merged = self.tables[0].clone();
+        // Oldest to newest, so the newest value for a key wins.
+        let mut entries = BTreeMap::new();
+        for (key, value) in self.tables.iter().flat_map(|t| t.iter()) {
+            entries.insert(key.to_vec(), value.to_vec());
+        }
+        let merged = SSTable::from_entries(entries.iter().map(|(k, v)| (&k[..], &v[..])), 0);
         
         self.tables.clear();
         self.total_size = 0;
@@ -70,8 +76,9 @@ impl Level {
 pub struct CompactionManager {
     pub levels: [Level; 4],
     level_multipliers: [usize; 4],
-    compacting: bool,
     level_capacity: usize,
+    next_id: u32,
+    next_offset: u64,
 }
 
 impl CompactionManager {
@@ -84,8 +91,9 @@ impl CompactionManager {
                 Level::new(3, level_capacity),
             ],
             level_multipliers: [1, 10, 100, 1000],
-            compacting: false,
             level_capacity,
+            next_id: 1,
+            next_offset: 0,
         }
     }
 
@@ -98,12 +106,8 @@ impl CompactionManager {
             return Ok(());
         }
         
-        let id = (self.levels[0].len() + 1) as u32;
-        let sstable = SSTable::from_memtable(memtable, id);
-        
-        let offset = (id as u64) * 1024 * 1024;
-        sstable.write_at(storage, offset)
-            .map_err(|_| CompactionError::WriteFailed)?;
+        let mut sstable = SSTable::from_memtable(memtable, 0);
+        self.write_table(&mut sstable, storage)?;
         
         self.levels[0].add_table(sstable)?;
         
@@ -116,18 +120,12 @@ impl CompactionManager {
         &mut self, 
         storage: &mut STORAGE,
     ) -> Result<(), CompactionError> {
-        if self.compacting {
-            return Ok(());
-        }
-        
-        for level_idx in 0..3 {
-            let next_level = level_idx + 1;
-            let max_size = self.get_level_max_size(level_idx);
-            
-            if self.levels[level_idx].total_size > max_size as u64 
-                && !self.levels[level_idx].is_empty() 
-            {
-                self.compact_level(level_idx, next_level, storage)?;
+        // Compact a level that is too big or has no room left; the last level merges into itself.
+        for level_idx in 0..4 {
+            let too_big = level_idx < 3
+                && self.levels[level_idx].total_size > self.get_level_max_size(level_idx) as u64;
+            if too_big || self.levels[level_idx].is_full() {
+                self.compact_level(level_idx, (level_idx + 1).min(3), storage)?;
             }
         }
         
@@ -140,8 +138,6 @@ impl CompactionManager {
         to_level: usize,
         storage: &mut STORAGE,
     ) -> Result<(), CompactionError> {
-        self.compacting = true;
-        
         let level_capacity = self.level_capacity;
         let mut source_level = core::mem::replace(
             &mut self.levels[from_level],
@@ -149,20 +145,23 @@ impl CompactionManager {
         );
         
         if source_level.is_empty() {
-            self.compacting = false;
             return Ok(());
         }
         
-        let merged = source_level.merge(storage)?;
-        
-        let id = (self.levels[to_level].len() + 1) as u32 + 100;
-        let offset = (id as u64) * 1024 * 1024;
-        merged.write_at(storage, offset)
-            .map_err(|_| CompactionError::WriteFailed)?;
+        let mut merged = source_level.merge(storage)?;
+        self.write_table(&mut merged, storage)?;
         
         self.levels[to_level].add_table(merged)?;
         
-        self.compacting = false;
+        Ok(())
+    }
+
+    /// Gives the table a unique id and writes it after the previous table.
+    fn write_table<STORAGE: Storage>(&mut self, table: &mut SSTable, storage: &mut STORAGE) -> Result<(), CompactionError> {
+        table.metadata.id = self.next_id;
+        self.next_id += 1;
+        table.write_at(storage, self.next_offset).map_err(|_| CompactionError::WriteFailed)?;
+        self.next_offset += table.total_size();
         Ok(())
     }
 

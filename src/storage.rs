@@ -1,5 +1,5 @@
 use core::fmt::Debug;
-use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 
 pub trait Storage {
     type Error: Debug + 'static + From<StorageError>;
@@ -39,7 +39,7 @@ impl From<StorageError> for std::io::Error {
 
 #[cfg(feature = "std")]
 pub struct InMemoryStorage {
-    data: BTreeMap<u64, u8>,
+    data: Vec<u8>,
     capacity: u64,
 }
 
@@ -47,14 +47,14 @@ pub struct InMemoryStorage {
 impl InMemoryStorage {
     pub fn new() -> Self {
         Self {
-            data: BTreeMap::new(),
+            data: Vec::new(),
             capacity: 1024 * 1024 * 100,
         }
     }
 
     pub fn with_capacity(capacity: u64) -> Self {
         Self {
-            data: BTreeMap::new(),
+            data: Vec::new(),
             capacity,
         }
     }
@@ -71,17 +71,18 @@ impl Storage for InMemoryStorage {
             return Err(Error::new(ErrorKind::StorageFull, "Storage full"));
         }
         
-        for (i, byte) in data.iter().enumerate() {
-            self.data.insert(offset + i as u64, *byte);
-        }
+        let end = offset as usize + data.len();
+        if self.data.len() < end { self.data.resize(end, 0); }
+        self.data[offset as usize..end].copy_from_slice(data);
         Ok(())
     }
 
     fn read_at(&mut self, offset: u64, data: &mut [u8]) -> Result<(), Self::Error> {
-        for (i, byte) in data.iter_mut().enumerate() {
-            let pos = offset + i as u64;
-            *byte = *self.data.get(&pos).unwrap_or(&0);
-        }
+        // Bytes never written read as zero.
+        let start = (offset as usize).min(self.data.len());
+        let n = (self.data.len() - start).min(data.len());
+        data[..n].copy_from_slice(&self.data[start..start + n]);
+        data[n..].fill(0);
         Ok(())
     }
 
