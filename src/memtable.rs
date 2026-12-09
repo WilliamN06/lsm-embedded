@@ -7,6 +7,7 @@ pub struct Entry<const K_SIZE: usize> {
     pub key: [u8; K_SIZE],
     pub value_offset: usize,
     pub value_len: u16,
+    pub deleted: bool,
 }
 
 pub struct Memtable<const K_SIZE: usize, const V_SIZE: usize> {
@@ -35,14 +36,22 @@ impl<const K_SIZE: usize, const V_SIZE: usize>
         }
     }
 
+    /// Inserts or overwrites `key`.
     pub fn insert(&mut self, key: &[u8; K_SIZE], value: &[u8]) -> Result<(), MemtableError> {
-        if self.entries.len() >= self.max_entries {
+        self.put(key, Some(value))
+    }
+
+    /// Records a tombstone that hides older values of `key`.
+    pub fn delete(&mut self, key: &[u8; K_SIZE]) -> Result<(), MemtableError> {
+        self.put(key, None)
+    }
+
+    fn put(&mut self, key: &[u8; K_SIZE], value: Option<&[u8]>) -> Result<(), MemtableError> {
+        let existing = self.index.get(key).copied();
+        if existing.is_none() && self.entries.len() >= self.max_entries {
             return Err(MemtableError::Full);
         }
-
-        if self.index.contains_key(key) {
-            return Err(MemtableError::KeyExists);
-        }
+        let (deleted, value) = (value.is_none(), value.unwrap_or(&[]));
 
         if value.len() > V_SIZE || K_SIZE + value.len() + 8 > crate::BLOCK_SIZE { // must fit one block
             return Err(MemtableError::ValueTooLarge);
@@ -68,26 +77,29 @@ impl<const K_SIZE: usize, const V_SIZE: usize>
             key: *key,
             value_offset: offset,
             value_len: value.len() as u16,
+            deleted,
         };
 
-        let idx = self.entries.len();
-        self.entries.push(entry);
-        self.index.insert(*key, idx);
+        match existing { // an overwritten value stays in the arena until clear()
+            Some(idx) => self.entries[idx] = entry,
+            None => {
+                self.index.insert(*key, self.entries.len());
+                self.entries.push(entry);
+            }
+        }
         self.total_bytes += K_SIZE + value.len();
 
         Ok(())
     }
 
     pub fn get(&self, key: &[u8; K_SIZE]) -> Option<&[u8]> {
-        let idx = *self.index.get(key)?;
-        let entry = &self.entries[idx];
-        let start = entry.value_offset;
-        let end = start + entry.value_len as usize;
-        if end <= self.arena.len() {
-            Some(&self.arena[start..end])
-        } else {
-            None
-        }
+        self.lookup(key).flatten()
+    }
+
+    /// `Some(None)` means the key was deleted.
+    pub fn lookup(&self, key: &[u8; K_SIZE]) -> Option<Option<&[u8]>> {
+        let e = &self.entries[*self.index.get(key)?];
+        Some((!e.deleted).then(|| &self.arena[e.value_offset..e.value_offset + e.value_len as usize]))
     }
 
     pub fn is_full(&self) -> bool {
@@ -132,7 +144,7 @@ pub struct MemtableIter<'a, const K_SIZE: usize> {
 impl<'a, const K_SIZE: usize> Iterator
     for MemtableIter<'a, K_SIZE> 
 {
-    type Item = (&'a [u8; K_SIZE], &'a [u8]);
+    type Item = (&'a [u8; K_SIZE], Option<&'a [u8]>); // None for a delete
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.pos >= self.entries.len() {
@@ -142,18 +154,13 @@ impl<'a, const K_SIZE: usize> Iterator
         self.pos += 1;
         let start = entry.value_offset;
         let end = start + entry.value_len as usize;
-        if end <= self.arena.len() {
-            Some((&entry.key, &self.arena[start..end]))
-        } else {
-            None
-        }
+        Some((&entry.key, (!entry.deleted).then(|| &self.arena[start..end])))
     }
 }
 
 #[derive(Debug, PartialEq)]
 pub enum MemtableError {
     Full,
-    KeyExists,
     ValueTooLarge,
     ArenaFull,
 }
@@ -163,7 +170,6 @@ impl core::fmt::Display for MemtableError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             MemtableError::Full => write!(f, "Memtable is full"),
-            MemtableError::KeyExists => write!(f, "Key already exists"),
             MemtableError::ValueTooLarge => write!(f, "Value exceeds maximum size"),
             MemtableError::ArenaFull => write!(f, "Value arena is full"),
         }
@@ -226,7 +232,7 @@ mod tests {
         
         let mut count = 0;
         for (key, val) in mt.iter() {
-            assert_eq!(val, &value[..]);
+            assert_eq!(val, Some(&value[..]));
             assert_eq!(key[0], count);
             count += 1;
         }

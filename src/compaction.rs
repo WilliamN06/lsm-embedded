@@ -43,12 +43,12 @@ impl Level {
     }
 
     pub fn get(&self, key: &[u8]) -> Option<&[u8]> {
-        for table in self.tables.iter().rev() { // newest first
-            if let Some(value) = table.get(key) {
-                return Some(value);
-            }
-        }
-        None
+        self.lookup(key).flatten()
+    }
+
+    /// Newest record for `key`, newest table first; `Some(None)` is a tombstone.
+    pub fn lookup(&self, key: &[u8]) -> Option<Option<&[u8]>> {
+        self.tables.iter().rev().find_map(|t| t.lookup(key))
     }
 
     pub fn merge<STORAGE: Storage>(
@@ -62,9 +62,9 @@ impl Level {
         // Oldest to newest, so the newest value for a key wins.
         let mut entries = BTreeMap::new();
         for (key, value) in self.tables.iter().flat_map(|t| t.iter()) {
-            entries.insert(key.to_vec(), value.to_vec());
+            entries.insert(key.to_vec(), value.map(<[u8]>::to_vec)); // tombstones are kept
         }
-        let merged = SSTable::from_entries(entries.iter().map(|(k, v)| (&k[..], &v[..])), 0);
+        let merged = SSTable::from_entries(entries.iter().map(|(k, v)| (&k[..], v.as_deref())), 0);
         
         self.tables.clear();
         self.total_size = 0;
@@ -172,12 +172,7 @@ impl CompactionManager {
     }
 
     pub fn get(&self, key: &[u8]) -> Option<&[u8]> {
-        for level in &self.levels {
-            if let Some(value) = level.get(key) {
-                return Some(value);
-            }
-        }
-        None
+        self.levels.iter().find_map(|l| l.lookup(key)).flatten()
     }
 
     pub fn stats(&self) -> CompactionStats {

@@ -7,6 +7,7 @@ use core::fmt;
 
 const METADATA_MAGIC: u32 = 0x4D534C31;
 const METADATA_SIZE: usize = 64;
+const TOMBSTONE: u32 = u32::MAX; // value length that marks a delete
 
 #[derive(Copy, Clone, Debug)]
 pub struct Block {
@@ -114,7 +115,7 @@ impl SSTable {
     }
 
     /// Builds a table from entries sorted by key.
-    pub fn from_entries<'a>(entries: impl Iterator<Item = (&'a [u8], &'a [u8])>, id: u32) -> Self {
+    pub fn from_entries<'a>(entries: impl Iterator<Item = (&'a [u8], Option<&'a [u8]>)>, id: u32) -> Self {
         let mut blocks = Vec::new();
         let mut block_offsets = Vec::new();
         let mut current_block_data = Vec::<u8>::with_capacity(BLOCK_SIZE);
@@ -123,6 +124,8 @@ impl SSTable {
         let mut max_key = [0x00u8; 16];
 
         for (key, value) in entries {
+            let value_len = value.map_or(TOMBSTONE, |v| v.len() as u32);
+            let value = value.unwrap_or(&[]);
             let entry_size = key.len() + value.len() + 8;
             if current_block_data.len() + entry_size > BLOCK_SIZE && !current_block_data.is_empty() {
                 blocks.push(Block::new(&current_block_data).expect("entries fit in a block"));
@@ -132,7 +135,7 @@ impl SSTable {
             // Write: key_len (4 bytes), key (K bytes), value_len (4 bytes), value
             current_block_data.extend_from_slice(&(key.len() as u32).to_le_bytes());
             current_block_data.extend_from_slice(&key[..]);
-            current_block_data.extend_from_slice(&(value.len() as u32).to_le_bytes());
+            current_block_data.extend_from_slice(&value_len.to_le_bytes());
             current_block_data.extend_from_slice(value);
 
             let n = key.len().min(16);
@@ -234,6 +237,11 @@ impl SSTable {
     }
 
     pub fn get(&self, key: &[u8]) -> Option<&[u8]> {
+        self.lookup(key).flatten()
+    }
+
+    /// `Some(None)` means the key was deleted in this table.
+    pub fn lookup(&self, key: &[u8]) -> Option<Option<&[u8]>> {
         Self::find_key_in_block(&self.blocks[self.block_for(key)?], key)
     }
 
@@ -251,15 +259,15 @@ impl SSTable {
             let _ = cache.insert(block_id, &block.data);
         }
         let data = cache.peek(block_id).expect("block was just cached");
-        Ok(block_entries(data).find(|(k, _)| *k == key).map(|(_, v)| v.to_vec()))
+        Ok(block_entries(data).find(|(k, _)| *k == key).and_then(|(_, v)| v.map(<[u8]>::to_vec)))
     }
 
     /// All entries in key order.
-    pub fn iter(&self) -> impl Iterator<Item = (&[u8], &[u8])> + '_ {
+    pub fn iter(&self) -> impl Iterator<Item = (&[u8], Option<&[u8]>)> + '_ {
         self.blocks.iter().flat_map(|block| block_entries(&block.data))
     }
 
-    fn find_key_in_block<'a>(block: &'a Block, key: &[u8]) -> Option<&'a [u8]> {
+    fn find_key_in_block<'a>(block: &'a Block, key: &[u8]) -> Option<Option<&'a [u8]>> {
         block_entries(&block.data).find(|(k, _)| *k == key).map(|(_, v)| v)
     }
 
@@ -351,15 +359,15 @@ impl SSTable {
     }
 }
 
-fn block_entries<'a>(data: &'a [u8]) -> impl Iterator<Item = (&'a [u8], &'a [u8])> + 'a {
+fn block_entries<'a>(data: &'a [u8]) -> impl Iterator<Item = (&'a [u8], Option<&'a [u8]>)> + 'a {
     let mut pos = 0;
     core::iter::from_fn(move || {
         let key_len = u32::from_le_bytes(data.get(pos..pos + 4)?.try_into().ok()?) as usize;
         let key = data.get(pos + 4..pos + 4 + key_len).filter(|_| key_len > 0)?;
         pos += 4 + key_len;
-        let val_len = u32::from_le_bytes(data.get(pos..pos + 4)?.try_into().ok()?) as usize;
-        let value = data.get(pos + 4..pos + 4 + val_len)?;
-        pos += 4 + val_len;
+        let val_len = u32::from_le_bytes(data.get(pos..pos + 4)?.try_into().ok()?);
+        let value = if val_len == TOMBSTONE { None } else { Some(data.get(pos + 4..pos + 4 + val_len as usize)?) };
+        pos += 4 + value.map_or(0, <[u8]>::len);
         Some((key, value))
     })
 }

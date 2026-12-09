@@ -141,6 +141,23 @@ fn flush_batches(compactor: &mut CompactionManager, storage: &mut InMemoryStorag
 }
 
 #[test]
+fn test_overwrites_and_deletes_across_tables() {
+    let (mut storage, mut compactor) = (InMemoryStorage::new(), CompactionManager::new(5));
+    let mut memtable = TestMemtable::new(10);
+    memtable.insert(&make_key(1), b"old").unwrap();
+    memtable.insert(&make_key(2), b"gone").unwrap();
+    compactor.flush_memtable(&memtable, &mut storage).unwrap();
+    memtable.clear();
+    memtable.insert(&make_key(1), b"new").unwrap();
+    memtable.delete(&make_key(2)).unwrap();
+    compactor.flush_memtable(&memtable, &mut storage).unwrap();
+
+    assert_eq!((compactor.get(&make_key(1)), compactor.get(&make_key(2))), (Some(&b"new"[..]), None));
+    let merged = compactor.levels[0].merge(&mut storage).unwrap();
+    assert_eq!((merged.get(&make_key(1)), merged.lookup(&make_key(2))), (Some(&b"new"[..]), Some(None)));
+}
+
+#[test]
 fn test_compaction_past_size_threshold() {
     // ~100 KB per flush, so level 0 passes 1 MB on the 11th flush.
     let (mut storage, mut compactor) = (InMemoryStorage::new(), CompactionManager::new(50));

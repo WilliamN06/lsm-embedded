@@ -14,6 +14,7 @@ pub mod compaction;
 pub mod cache;
 pub mod bloom;
 pub mod wasm;
+pub mod wal;
 
 pub use memtable::{Memtable, MemtableError};
 pub use sstable::{SSTable, Block};
@@ -21,6 +22,7 @@ pub use storage::{Storage, StorageError, InMemoryStorage};
 pub use compaction::{CompactionManager, CompactionStats, Level};
 pub use cache::RingCache;
 pub use bloom::PartitionedBloom;
+pub use wal::Wal;
 
 pub const BLOCK_SIZE: usize = 4096;
 pub const DEFAULT_KEY_SIZE: usize = 16;
