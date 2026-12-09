@@ -1,5 +1,6 @@
 use crate::{BLOCK_SIZE, storage::Storage};
 use crate::storage::StorageError;
+use crate::{bloom::PartitionedBloom, cache::RingCache};
 use alloc::vec::Vec;
 use crc32fast::Hasher;
 use core::fmt;
@@ -88,6 +89,9 @@ pub struct SSTable {
     pub metadata: SSTableMetadata,
     pub blocks: Vec<Block>,
     pub block_offsets: Vec<u64>,
+    pub base_offset: u64, // where the table starts; set by read_at and the compaction manager
+    bloom: PartitionedBloom,
+    first_keys: Vec<Vec<u8>>,
 }
 
 impl fmt::Debug for SSTable {
@@ -150,11 +154,32 @@ impl SSTable {
             offset += (BLOCK_SIZE + 4) as u64;
         }
 
+        let (bloom, first_keys) = Self::index(&blocks);
         Self {
             metadata: SSTableMetadata::new(id, blocks.len() as u32, key_count, min_key, max_key, offset),
             blocks,
             block_offsets,
+            base_offset: 0,
+            bloom,
+            first_keys,
         }
+    }
+
+    /// A bloom partition and the first key of every block.
+    fn index(blocks: &[Block]) -> (PartitionedBloom, Vec<Vec<u8>>) {
+        let per_block = blocks.iter().map(|b| block_entries(&b.data).count()).max().unwrap_or(0);
+        let mut bloom = PartitionedBloom::with_expected_keys(blocks.len(), 4, per_block);
+        for (i, block) in blocks.iter().enumerate() {
+            block_entries(&block.data).for_each(|(key, _)| bloom.insert(i, key).unwrap());
+        }
+        let first_keys = blocks.iter().map(|b| block_entries(&b.data).next().map_or(Vec::new(), |(k, _)| k.to_vec()));
+        (bloom, first_keys.collect())
+    }
+
+    /// The only block that can hold `key`, unless the bloom filter rules it out.
+    fn block_for(&self, key: &[u8]) -> Option<usize> {
+        let i = self.first_keys.partition_point(|k| &k[..] <= key).checked_sub(1)?;
+        self.bloom.might_contain(i, key).unwrap_or(true).then_some(i)
     }
 
     pub fn write_at<STORAGE: Storage>(&self, storage: &mut STORAGE, base_offset: u64) -> Result<(), <STORAGE as Storage>::Error> {
@@ -196,11 +221,8 @@ impl SSTable {
             block_offsets.push(offset - data_start);
         }
         
-        Ok(Self {
-            metadata,
-            blocks,
-            block_offsets,
-        })
+        let (bloom, first_keys) = Self::index(&blocks);
+        Ok(Self { metadata, blocks, block_offsets, base_offset, bloom, first_keys })
     }
 
     pub fn write<STORAGE: Storage>(&self, storage: &mut STORAGE) -> Result<(), <STORAGE as Storage>::Error> {
@@ -212,12 +234,24 @@ impl SSTable {
     }
 
     pub fn get(&self, key: &[u8]) -> Option<&[u8]> {
-        for block in &self.blocks {
-            if let Some(value) = Self::find_key_in_block(block, key) {
-                return Some(value);
+        Self::find_key_in_block(&self.blocks[self.block_for(key)?], key)
+    }
+
+    /// Reads `key` from storage, checking the bloom filter and then the cache first.
+    pub fn get_cached<STORAGE: Storage, const N: usize>(
+        &self, key: &[u8], storage: &mut STORAGE, cache: &mut RingCache<N>,
+    ) -> Result<Option<Vec<u8>>, <STORAGE as Storage>::Error> {
+        let Some(i) = self.block_for(key) else { return Ok(None) };
+        let block_id = ((self.metadata.id as u64) << 32) | i as u64;
+        if cache.get(block_id).is_none() {
+            let block = Block::read(storage, self.base_offset + METADATA_SIZE as u64 + self.block_offsets[i])?;
+            if !block.verify() {
+                return Err(StorageError::Corruption.into());
             }
+            let _ = cache.insert(block_id, &block.data);
         }
-        None
+        let data = cache.peek(block_id).expect("block was just cached");
+        Ok(block_entries(data).find(|(k, _)| *k == key).map(|(_, v)| v.to_vec()))
     }
 
     /// All entries in key order.
@@ -429,5 +463,12 @@ mod tests {
             let result = read_sstable.get(&key);
             assert_eq!(result, Some(&value[..]), "Failed for key {}", i);
         }
+
+        let (mut cache, mut key) = (RingCache::<2>::new(), [0u8; 16]);
+        key[0] = 1;
+        for _ in 0..2 {
+            assert_eq!(read_sstable.get_cached(&key, &mut storage, &mut cache).unwrap().as_deref(), Some(&value[..]));
+        }
+        assert_eq!(cache.hit_rate(), 0.5);
     }
 }

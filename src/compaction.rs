@@ -160,6 +160,7 @@ impl CompactionManager {
     fn write_table<STORAGE: Storage>(&mut self, table: &mut SSTable, storage: &mut STORAGE) -> Result<(), CompactionError> {
         table.metadata.id = self.next_id;
         self.next_id += 1;
+        table.base_offset = self.next_offset;
         table.write_at(storage, self.next_offset).map_err(|_| CompactionError::WriteFailed)?;
         self.next_offset += table.total_size();
         Ok(())

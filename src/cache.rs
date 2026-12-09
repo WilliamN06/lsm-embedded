@@ -51,6 +51,11 @@ impl<const N: usize> RingCache<N> {
         None
     }
 
+    /// Like `get`, but does not count a hit or miss.
+    pub fn peek(&self, block_id: u64) -> Option<&[u8]> {
+        self.slots.iter().find(|s| s.valid && s.block_id == block_id).map(|s| &s.data[..])
+    }
+
     pub fn insert(&mut self, block_id: u64, data: &[u8]) -> Result<(), CacheError> {
         for slot in &mut self.slots {
             if slot.valid && slot.block_id == block_id {

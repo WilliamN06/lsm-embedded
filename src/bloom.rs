@@ -1,29 +1,30 @@
 use alloc::vec::Vec;
 
+#[derive(Clone)]
 pub struct BloomPartition {
-    bits: u64,
+    bits: Vec<u64>, // ~10 bits per expected key
     hash_count: u8,
 }
 
 impl BloomPartition {
-    pub fn new(hash_count: u8) -> Self {
+    pub fn new(hash_count: u8, expected_keys: usize) -> Self {
         Self {
-            bits: 0,
+            bits: vec![0; (expected_keys * 10).div_ceil(64).max(1)],
             hash_count: hash_count.min(6),
         }
     }
 
     pub fn insert(&mut self, key: &[u8]) {
         for i in 0..self.hash_count {
-            let hash = self.hash_key(key, i);
-            self.bits |= 1 << (hash % 64);
+            let bit = self.hash_key(key, i) % (self.bits.len() * 64);
+            self.bits[bit / 64] |= 1 << (bit % 64);
         }
     }
 
     pub fn might_contain(&self, key: &[u8]) -> bool {
         for i in 0..self.hash_count {
-            let hash = self.hash_key(key, i);
-            if (self.bits & (1 << (hash % 64))) == 0 {
+            let bit = self.hash_key(key, i) % (self.bits.len() * 64);
+            if (self.bits[bit / 64] & (1 << (bit % 64))) == 0 {
                 return false;
             }
         }
@@ -42,23 +43,26 @@ impl BloomPartition {
     }
 
     pub fn memory_usage(&self) -> usize {
-        8
+        self.bits.len() * 8
     }
 }
 
+#[derive(Clone)]
 pub struct PartitionedBloom {
     partitions: Vec<BloomPartition>,
     loaded: Vec<bool>,
-    hash_count: u8,
     max_partitions: usize,
 }
 
 impl PartitionedBloom {
     pub fn new(max_partitions: usize, hash_count: u8) -> Self {
+        Self::with_expected_keys(max_partitions, hash_count, 64)
+    }
+
+    pub fn with_expected_keys(max_partitions: usize, hash_count: u8, keys_per_partition: usize) -> Self {
         Self {
-            partitions: Vec::with_capacity(max_partitions),
+            partitions: vec![BloomPartition::new(hash_count, keys_per_partition); max_partitions],
             loaded: vec![false; max_partitions],
-            hash_count: hash_count.min(6),
             max_partitions,
         }
     }
@@ -72,8 +76,6 @@ impl PartitionedBloom {
             return Ok(());
         }
 
-        let partition = BloomPartition::new(self.hash_count);
-        self.partitions.push(partition);
         self.loaded[block_index] = true;
 
         Ok(())
@@ -108,11 +110,11 @@ impl PartitionedBloom {
     }
 
     pub fn is_full(&self) -> bool {
-        self.partitions.len() >= self.max_partitions
+        self.loaded.iter().all(|&l| l)
     }
 
     pub fn memory_usage(&self) -> usize {
-        self.partitions.len() * 8
+        self.partitions.iter().map(BloomPartition::memory_usage).sum()
     }
 }
 
@@ -158,5 +160,17 @@ mod tests {
         let fp_rate = false_positives as f32 / 20.0;
         println!("False positive rate: {:.2}%", fp_rate * 100.0);
         assert!(fp_rate < 0.05);
+    }
+
+    #[test]
+    fn test_bloom_many_keys_and_out_of_order_partitions() {
+        let mut filter = PartitionedBloom::with_expected_keys(3, 4, 1000);
+        for i in 0..1000 {
+            filter.insert(2, format!("key{}", i).as_bytes()).unwrap();
+        }
+        filter.insert(0, b"zero").unwrap();
+        assert!(filter.might_contain(0, b"zero").unwrap());
+        let fp = (1000..2000).filter(|i| filter.might_contain(2, format!("key{}", i).as_bytes()).unwrap()).count();
+        assert!(fp < 50, "{} false positives", fp);
     }
 }
