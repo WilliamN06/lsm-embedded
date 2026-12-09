@@ -1,7 +1,7 @@
 use crate::sstable::SSTable;
 use crate::storage::Storage;
 use alloc::collections::BTreeMap;
-use alloc::vec::Vec;
+use alloc::{vec, vec::Vec};
 
 pub struct Level {
     pub tables: Vec<SSTable>,
@@ -79,6 +79,7 @@ pub struct CompactionManager {
     level_capacity: usize,
     next_id: u32,
     next_offset: u64,
+    seq: u64, // manifest version
 }
 
 impl CompactionManager {
@@ -93,7 +94,8 @@ impl CompactionManager {
             level_multipliers: [1, 10, 100, 1000],
             level_capacity,
             next_id: 1,
-            next_offset: 0,
+            next_offset: 2 * (16 + 36 * level_capacity as u64), // after the two manifest slots
+            seq: 0,
         }
     }
 
@@ -112,8 +114,7 @@ impl CompactionManager {
         self.levels[0].add_table(sstable)?;
         
         self.maybe_compact(storage)?;
-        
-        Ok(())
+        self.save_manifest(storage) // after this the WAL can be reset
     }
 
     pub fn maybe_compact<STORAGE: Storage>(
@@ -154,6 +155,60 @@ impl CompactionManager {
         self.levels[to_level].add_table(merged)?;
         
         Ok(())
+    }
+
+    /// Reloads the tables listed in the newest intact manifest in `storage`.
+    pub fn open<STORAGE: Storage>(level_capacity: usize, storage: &mut STORAGE) -> Result<Self, CompactionError> {
+        let mut manager = Self::new(level_capacity);
+        let mut best = (0, Vec::new());
+        for slot in 0..2 {
+            let mut buf = vec![0u8; manager.slot_size() as usize];
+            if storage.read_at(slot * manager.slot_size(), &mut buf).is_err() {
+                continue;
+            }
+            let field = |i: usize| u32::from_le_bytes(buf[i..i + 4].try_into().unwrap());
+            let (seq, len) = (u64::from_le_bytes(buf[4..12].try_into().unwrap()), 16 + 9 * field(12) as usize);
+            if seq > best.0 && len <= buf.len() && crc32fast::hash(&buf[4..len]) == field(0) {
+                best = (seq, buf[16..len].to_vec());
+            }
+        }
+        manager.seq = best.0;
+        for entry in best.1.chunks_exact(9) {
+            let offset = u64::from_le_bytes(entry[1..].try_into().unwrap());
+            let table = SSTable::read_at(storage, offset).map_err(|_| CompactionError::ReadFailed)?;
+            manager.next_offset = manager.next_offset.max(offset + table.total_size());
+            manager.next_id = manager.next_id.max(table.metadata.id + 1);
+            manager.levels[entry[0] as usize].add_table(table)?;
+        }
+        Ok(manager)
+    }
+
+    /// Two manifest slots sit at the start of storage. Saves alternate between them,
+    /// so a torn write leaves the previous manifest intact.
+    fn slot_size(&self) -> u64 {
+        16 + 36 * self.level_capacity as u64
+    }
+
+    /// Manifest: crc32 | seq u64 | count u32 | (level u8, offset u64) per table.
+    fn save_manifest<STORAGE: Storage>(&mut self, storage: &mut STORAGE) -> Result<(), CompactionError> {
+        self.seq += 1;
+        let mut buf = vec![0u8; 16];
+        for (level, tables) in self.levels.iter().map(|l| &l.tables).enumerate() {
+            tables.iter().for_each(|t| {
+                buf.push(level as u8);
+                buf.extend_from_slice(&t.base_offset.to_le_bytes());
+            });
+        }
+        let count = (buf.len() as u32 - 16) / 9;
+        buf[4..12].copy_from_slice(&self.seq.to_le_bytes());
+        buf[12..16].copy_from_slice(&count.to_le_bytes());
+        let crc = crc32fast::hash(&buf[4..]);
+        buf[..4].copy_from_slice(&crc.to_le_bytes());
+        // Sync first: the manifest must never point at tables that are not durable.
+        storage.sync()
+            .and_then(|_| storage.write_at((self.seq % 2) * self.slot_size(), &buf))
+            .and_then(|_| storage.sync())
+            .map_err(|_| CompactionError::WriteFailed)
     }
 
     /// Gives the table a unique id and writes it after the previous table.
@@ -203,6 +258,7 @@ impl CompactionManager {
 pub enum CompactionError {
     LevelFull,
     WriteFailed,
+    ReadFailed,
     NoTables,
     MergeFailed,
 }
@@ -213,6 +269,7 @@ impl core::fmt::Display for CompactionError {
         match self {
             CompactionError::LevelFull => write!(f, "Level is full"),
             CompactionError::WriteFailed => write!(f, "Write to storage failed"),
+            CompactionError::ReadFailed => write!(f, "Read from storage failed"),
             CompactionError::NoTables => write!(f, "No tables to merge"),
             CompactionError::MergeFailed => write!(f, "Merge operation failed"),
         }

@@ -1,10 +1,6 @@
 #![cfg_attr(not(feature = "std"), no_std)]
-#![cfg_attr(not(feature = "std"), no_main)]
 #![forbid(unsafe_code)]
 
-extern crate alloc;
-
-#[cfg(feature = "alloc")]
 extern crate alloc;
 
 pub mod memtable;
@@ -18,7 +14,9 @@ pub mod wal;
 
 pub use memtable::{Memtable, MemtableError};
 pub use sstable::{SSTable, Block};
-pub use storage::{Storage, StorageError, InMemoryStorage};
+pub use storage::{Storage, StorageError};
+#[cfg(feature = "std")]
+pub use storage::InMemoryStorage;
 pub use compaction::{CompactionManager, CompactionStats, Level};
 pub use cache::RingCache;
 pub use bloom::PartitionedBloom;

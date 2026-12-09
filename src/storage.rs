@@ -1,4 +1,5 @@
 use core::fmt::Debug;
+#[cfg(feature = "std")]
 use alloc::vec::Vec;
 
 pub trait Storage {

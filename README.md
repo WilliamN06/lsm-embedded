@@ -28,11 +28,13 @@ Edge devices need fast write-optimised storage, but existing solutions don't fit
 
 ## Features
 
--  **`no_std` support** — Works on embedded devices without a heap
+-  **`no_std` + `alloc` support** — Works on embedded devices that provide a heap allocator
 -  **WASM support** — Compiles to WebAssembly for edge computing
--  **Fixed memory footprint** — No dynamic allocation in the critical path
+-  **Bounded memtable** — Entry count and value arena are fixed up front; flushing and compaction allocate
 -  **Write-optimised** — Tiered compaction for high ingestion rates
--  **Small footprint** — ~8MB peak memory usage
+-  **Crash-safe** — Write-ahead log and a double-buffered manifest, both checksummed
+-  **Updates and deletes** — Overwrites and tombstones; the newest value wins
+-  **Benchmarks** — Run `cargo bench`; no figures are published yet
 -  **Flexible storage** — Works with files, SPI flash, or in-memory
 -  **Rust safe code** — `#![forbid(unsafe_code)]`
 

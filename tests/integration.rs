@@ -166,6 +166,15 @@ fn test_compaction_past_size_threshold() {
 }
 
 #[test]
+fn test_reopen_after_restart() {
+    let (mut storage, mut compactor) = (InMemoryStorage::new(), CompactionManager::new(3));
+    flush_batches(&mut compactor, &mut storage, 8, b"v");
+    let reopened = CompactionManager::open(3, &mut storage).unwrap();
+    assert_eq!(reopened.stats().total_tables, compactor.stats().total_tables);
+    (0..800).for_each(|k| assert_eq!(reopened.get(&make_key(k)), Some(&b"v"[..])));
+}
+
+#[test]
 fn test_compaction_when_levels_fill_by_count() {
     let (mut storage, mut compactor) = (InMemoryStorage::new(), CompactionManager::new(3));
     flush_batches(&mut compactor, &mut storage, 40, b"v");

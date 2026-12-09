@@ -1,4 +1,4 @@
-use alloc::vec::Vec;
+use alloc::{vec, vec::Vec};
 
 #[derive(Clone)]
 pub struct BloomPartition {
